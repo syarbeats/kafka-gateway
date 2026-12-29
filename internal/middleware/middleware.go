@@ -1,7 +1,12 @@
 package middleware
 
 import (
+	"kafka-gateway/internal/auth"
 	"kafka-gateway/internal/config"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,19 +39,51 @@ func init() {
 	prometheus.MustRegister(httpRequestDuration)
 }
 
-// CORS middleware for handling cross-origin requests
-func CORS() gin.HandlerFunc {
+// CORS lets pages from the allowed origins call the API. Browsers attach the
+// client certificate to cross-site requests on their own, so writes that come
+// from any other site are refused.
+func CORS(allowedOrigins []string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
-		c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
-		c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, accept, origin, Cache-Control, X-Requested-With")
-		c.Writer.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET, PUT, DELETE")
+		origin := c.GetHeader("Origin")
+		if origin == "" {
+			c.Next()
+			return
+		}
+		c.Writer.Header().Add("Vary", "Origin")
 
-		if c.Request.Method == "OPTIONS" {
-			c.AbortWithStatus(204)
+		if slices.Contains(allowedOrigins, origin) {
+			c.Writer.Header().Set("Access-Control-Allow-Origin", origin)
+			c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
+			c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
+			c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			if c.Request.Method == http.MethodOptions {
+				c.AbortWithStatus(http.StatusNoContent)
+				return
+			}
+			c.Next()
 			return
 		}
 
+		// A read may proceed, since without CORS headers the browser hides the
+		// response from the calling page.
+		read := c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead
+		if !read && !sameOrigin(origin, c.Request.Host) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-origin request not allowed"})
+			return
+		}
+		c.Next()
+	}
+}
+
+func sameOrigin(origin, host string) bool {
+	u, err := url.Parse(origin)
+	return err == nil && u.Scheme == "https" && u.Host == host
+}
+
+// MaxBodySize limits how much of a request body is read.
+func MaxBodySize(limit int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 		c.Next()
 	}
 }
@@ -78,7 +115,7 @@ func Logger(logger *zap.Logger) gin.HandlerFunc {
 	}
 }
 
-// Auth middleware for JWT authentication
+// Auth middleware checks the shared API token
 func Auth(cfg config.AuthConfig) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if !cfg.Enabled {
@@ -92,26 +129,8 @@ func Auth(cfg config.AuthConfig) gin.HandlerFunc {
 			return
 		}
 
-		authHeader := c.GetHeader("Authorization")
-		if authHeader == "" {
-			c.JSON(401, gin.H{"error": "Authorization header is required"})
-			c.Abort()
-			return
-		}
-
-		// Extract the token from the Authorization header
-		// Expected format: "Bearer <token>"
-		parts := strings.Split(authHeader, " ")
-		if len(parts) != 2 || parts[0] != "Bearer" {
-			c.JSON(401, gin.H{"error": "Invalid authorization header format"})
-			c.Abort()
-			return
-		}
-
-		token := parts[1]
-		if token != cfg.Secret {
-			c.JSON(401, gin.H{"error": "Invalid token"})
-			c.Abort()
+		if err := auth.CheckBearer(c.GetHeader("Authorization"), cfg.Secret); err != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 			return
 		}
 
@@ -123,7 +142,6 @@ func Auth(cfg config.AuthConfig) gin.HandlerFunc {
 func Metrics() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
-		path := c.Request.URL.Path
 		method := c.Request.Method
 
 		c.Next()
@@ -131,7 +149,14 @@ func Metrics() gin.HandlerFunc {
 		status := c.Writer.Status()
 		duration := time.Since(start).Seconds()
 
-		httpRequestsTotal.WithLabelValues(method, path, string(rune(status))).Inc()
+		// Label by route, not by raw path: a series per topic or per mistyped
+		// URL would grow without limit.
+		path := c.FullPath()
+		if path == "" {
+			path = "unmatched"
+		}
+
+		httpRequestsTotal.WithLabelValues(method, path, strconv.Itoa(status)).Inc()
 		httpRequestDuration.WithLabelValues(method, path).Observe(duration)
 	}
 }
