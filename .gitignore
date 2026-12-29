@@ -1,0 +1,9 @@
+# Built binaries
+/kafka-gateway
+/gateway
+*.exe
+*.exe~
+
+# Certificates and private keys, created by scripts/generate_certs.sh
+/certs/
+/scripts/certs/

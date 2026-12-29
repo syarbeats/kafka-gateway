@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"io"
 	"kafka-gateway/internal/kafka"
 	"net/http"
@@ -30,6 +31,54 @@ func HealthCheck(c *gin.Context) {
 	})
 }
 
+// @Summary Readiness check endpoint
+// @Description Report whether the service can reach Kafka
+// @Tags health
+// @Produce json
+// @Success 200 {object} map[string]string
+// @Failure 503 {object} map[string]string
+// @Router /ready [get]
+func Ready(client kafka.Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if err := client.Ping(); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not ready", "error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ready"})
+	}
+}
+
+// bindError reports a request body that could not be read or is not valid.
+func bindError(c *gin.Context, err error) {
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body is too large"})
+	case errors.Is(err, io.EOF):
+		c.JSON(http.StatusBadRequest, gin.H{"error": "request body is required"})
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	}
+}
+
+// kafkaError reports a failed Kafka operation with the matching HTTP status.
+func kafkaError(c *gin.Context, err error) {
+	status := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, kafka.ErrInvalidArgument):
+		status = http.StatusBadRequest
+	case errors.Is(err, kafka.ErrForbidden):
+		status = http.StatusForbidden
+	case errors.Is(err, kafka.ErrTopicNotFound):
+		status = http.StatusNotFound
+	case errors.Is(err, kafka.ErrTopicExists):
+		status = http.StatusConflict
+	case errors.Is(err, kafka.ErrUnavailable):
+		status = http.StatusServiceUnavailable
+	}
+	c.JSON(status, gin.H{"error": err.Error()})
+}
+
 // @Summary Publish message to Kafka topic
 // @Description Publish a message to a specified Kafka topic
 // @Tags kafka
@@ -40,22 +89,17 @@ func HealthCheck(c *gin.Context) {
 // @Success 200 {object} map[string]string
 // @Failure 400 {object} map[string]string
 // @Failure 500 {object} map[string]string
+// @Failure 404 {object} map[string]string
+// @Failure 413 {object} map[string]string
+// @Failure 503 {object} map[string]string
 // @Router /api/v1/publish/{topic} [post]
-func PublishMessage(client *kafka.Client) gin.HandlerFunc {
+func PublishMessage(client kafka.Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		topic := c.Param("topic")
-		if topic == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "topic is required"})
-			return
-		}
 
 		var msg MessageRequest
 		if err := c.ShouldBindJSON(&msg); err != nil {
-			if err == io.EOF {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "request body is required"})
-				return
-			}
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			bindError(c, err)
 			return
 		}
 
@@ -66,7 +110,7 @@ func PublishMessage(client *kafka.Client) gin.HandlerFunc {
 
 		err := client.PublishMessage(topic, key, []byte(msg.Value))
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			kafkaError(c, err)
 			return
 		}
 
@@ -84,12 +128,13 @@ func PublishMessage(client *kafka.Client) gin.HandlerFunc {
 // @Produce json
 // @Success 200 {object} map[string][]string
 // @Failure 500 {object} map[string]string
+// @Failure 503 {object} map[string]string
 // @Router /api/v1/topics [get]
-func ListTopics(client *kafka.Client) gin.HandlerFunc {
+func ListTopics(client kafka.Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		topics, err := client.ListTopics()
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			kafkaError(c, err)
 			return
 		}
 
@@ -107,18 +152,16 @@ func ListTopics(client *kafka.Client) gin.HandlerFunc {
 // @Success 200 {object} map[string]interface{}
 // @Failure 400 {object} map[string]string
 // @Failure 500 {object} map[string]string
+// @Failure 404 {object} map[string]string
+// @Failure 503 {object} map[string]string
 // @Router /api/v1/topics/{topic}/partitions [get]
-func GetTopicPartitions(client *kafka.Client) gin.HandlerFunc {
+func GetTopicPartitions(client kafka.Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		topic := c.Param("topic")
-		if topic == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "topic is required"})
-			return
-		}
 
 		partitions, err := client.GetTopicPartitions(topic)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			kafkaError(c, err)
 			return
 		}
 
@@ -139,24 +182,22 @@ func GetTopicPartitions(client *kafka.Client) gin.HandlerFunc {
 // @Success 201 {object} map[string]string
 // @Failure 400 {object} map[string]string
 // @Failure 500 {object} map[string]string
+// @Failure 409 {object} map[string]string
+// @Failure 503 {object} map[string]string
 // @Router /api/v1/topics/{topic} [post]
-func CreateTopic(client *kafka.Client) gin.HandlerFunc {
+func CreateTopic(client kafka.Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		topic := c.Param("topic")
-		if topic == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "topic is required"})
-			return
-		}
 
 		var req CreateTopicRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			bindError(c, err)
 			return
 		}
 
-		err := client.CreateTopic(topic, req.NumPartitions, req.ReplicationFactor)
+		err := client.CreateTopic(topic, req.NumPartitions, int32(req.ReplicationFactor))
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			kafkaError(c, err)
 			return
 		}
 

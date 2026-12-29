@@ -1,17 +1,29 @@
+# Every key can be overridden by an environment variable, for example
+# KAFKA_GATEWAY_KAFKA_SASL_PASSWORD for kafka.sasl_password.
 server:
   address: ":8080"
+  grpc_address: ":9090"
   tls:
-    enabled: true
+    enabled: true  # Must be true
     ca_cert: "certs/ca/ca.crt"
     server_cert: "certs/server/server.crt"
     server_key: "certs/server/server.key"
+  cors:
+    allowed_origins: []  # Other sites that may call the API, e.g. "https://app.example.com"
 
 kafka:
   brokers:
     - "localhost:9092"
   consumer_group: "kafka-gateway"
   security_protocol: "PLAINTEXT"  # Options: PLAINTEXT, SASL_PLAINTEXT, SASL_SSL, SSL
+  sasl_mechanism: ""  # Options: PLAIN (default), SCRAM-SHA-256, SCRAM-SHA-512
+  sasl_username: ""
+  sasl_password: ""
+  tls:  # Used with SSL and SASL_SSL
+    ca_cert: ""      # Empty: trust the system's certificate authorities
+    client_cert: ""  # Only if the brokers ask for a client certificate
+    client_key: ""
 
 auth:
   enabled: false
-  secret: ""  # This will be your API key for authorization
+  secret: ""  # Token that clients send as "Authorization: Bearer <secret>"
